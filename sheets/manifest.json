@@ -1,0 +1,172 @@
+{
+ "skier": {
+  "w": 16,
+  "h": 16,
+  "count": 32
+ },
+ "npc": {
+  "w": 24,
+  "h": 24,
+  "count": 30
+ },
+ "boarder": {
+  "w": 20,
+  "h": 20,
+  "count": 30
+ },
+ "dog": {
+  "w": 21,
+  "h": 21,
+  "count": 15
+ },
+ "yeti": {
+  "w": 32,
+  "h": 32,
+  "count": 48
+ },
+ "yeti_eat": {
+  "w": 32,
+  "h": 32,
+  "count": 48
+ },
+ "pine_s": {
+  "w": 28,
+  "h": 28,
+  "count": 32
+ },
+ "pine_b": {
+  "w": 32,
+  "h": 32,
+  "count": 64
+ },
+ "pine_m": {
+  "w": 28,
+  "h": 28,
+  "count": 32
+ },
+ "pine_m2": {
+  "w": 28,
+  "h": 28,
+  "count": 32
+ },
+ "pine_m3": {
+  "w": 28,
+  "h": 28,
+  "count": 32
+ },
+ "dead": {
+  "w": 22,
+  "h": 22,
+  "count": 27
+ },
+ "rock": {
+  "w": 23,
+  "h": 23,
+  "count": 11
+ },
+ "rock2": {
+  "w": 16,
+  "h": 16,
+  "count": 11
+ },
+ "mound": {
+  "w": 16,
+  "h": 16,
+  "count": 4
+ },
+ "bump": {
+  "w": 24,
+  "h": 24,
+  "count": 8
+ },
+ "mogul": {
+  "w": 64,
+  "h": 64,
+  "count": 32
+ },
+ "flag_r": {
+  "w": 12,
+  "h": 12,
+  "count": 24
+ },
+ "flag_b": {
+  "w": 12,
+  "h": 12,
+  "count": 24
+ },
+ "tower": {
+  "w": 24,
+  "h": 24,
+  "count": 64
+ },
+ "gondola": {
+  "w": 26,
+  "h": 26,
+  "count": 32
+ },
+ "gondola2": {
+  "w": 26,
+  "h": 26,
+  "count": 32
+ },
+ "sled": {
+  "w": 26,
+  "h": 26,
+  "count": 32
+ },
+ "ramp": {
+  "w": 32,
+  "h": 32,
+  "count": 8
+ },
+ "sign_slalom": {
+  "w": 40,
+  "h": 40,
+  "count": 36
+ },
+ "sign_treeslalom": {
+  "w": 44,
+  "h": 44,
+  "count": 36
+ },
+ "sign_freestyle": {
+  "w": 40,
+  "h": 40,
+  "count": 35
+ },
+ "start_r": {
+  "w": 42,
+  "h": 42,
+  "count": 27
+ },
+ "start_l": {
+  "w": 42,
+  "h": 42,
+  "count": 27
+ },
+ "finish_r": {
+  "w": 50,
+  "h": 50,
+  "count": 29
+ },
+ "finish_l": {
+  "w": 50,
+  "h": 50,
+  "count": 29
+ },
+ "help": {
+  "w": 92,
+  "h": 92,
+  "count": 30
+ },
+ "help2": {
+  "w": 63,
+  "h": 63,
+  "count": 32
+ },
+ "pole": {
+  "w": 8,
+  "h": 8,
+  "count": 11
+ }
+}

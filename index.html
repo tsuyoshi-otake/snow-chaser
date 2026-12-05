@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>snow-chaser — a SkiFree homage</title>
+<link rel="icon" type="image/png" href="sprites/19.png">
+<meta name="description" content="ブラウザで遊べる SkiFree オマージュのスキーゲーム。スラローム、フリースタイル、そして雪男。">
+<meta name="theme-color" content="#808080">
+<!-- link previews (X / SNS). Absolute URLs assume GitHub Pages at tsuyoshi-otake.github.io/snow-chaser -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="snow-chaser">
+<meta property="og:title" content="snow-chaser — a SkiFree homage">
+<meta property="og:description" content="ブラウザで遊べる SkiFree オマージュのスキーゲーム。スラローム、フリースタイル、そして雪男。">
+<meta property="og:url" content="https://tsuyoshi-otake.github.io/snow-chaser/">
+<meta property="og:image" content="https://tsuyoshi-otake.github.io/snow-chaser/docs/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="雪男に追われながらジャンプするスキーヤーと snow-chaser のロゴ">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #ffffff; }
+  #game { display: block; width: 100vw; height: 100vh; cursor: default; image-rendering: pixelated; }
+  #titlebar {
+    position: fixed; top: 0; left: 0; right: 0; height: 18px;
+    background: #808080; color: #fff; font: 11px Tahoma, sans-serif;
+    display: flex; align-items: center; padding: 0 6px; gap: 6px;
+    user-select: none; z-index: 10;
+  }
+  #titlebar .icon { width: 12px; height: 12px; }
+</style>
+</head>
+<body>
+<div id="titlebar"><img class="icon" src="sprites/19.png"><span>snow-chaser</span></div>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+/* ============================================================
+   snow-chaser — a SkiFree homage. Game mechanics are
+   reconstructed from the yuv422/skifree_decomp
+   reverse-engineered source:
+
+   - world units are pixels; 16 px = 1 m (HUD Dist, Speed)
+   - 40 ms game tick; velocities are px/tick
+   - player frame model 0..21 with per-frame velocity structs
+     (unk_0=vAccel, unk_2=vTarget, unk_4=hAccel, unk_6=hDecay)
+   - fixed course geometry: slalom lane x[-576,-320] to y8640,
+     freestyle lane x[-160,160] to y16640, tree-slalom lane
+     x[320,512] to y16640, chairlift poles x=-128 step 2048
+   - four yetis guard x±16060 / y-2060 / y32060
+   - obstacles spawn on the border the player moves toward,
+     one per 60 px travelled, with region-based type tables
+   ============================================================ */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const TOPBAR = 18;
+const TICK = 0.04;            // seconds per game tick (updateTimerDurationMillis)
+const PX_PER_M = 16;          // HUD meters (dist = y/16, speed = vy*1000/(40*16))
+
+// the canvas backing store follows devicePixelRatio so HUD text stays sharp;
+// all drawing below is in CSS pixels
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  W = window.innerWidth; H = window.innerHeight;
+  DPR = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.imageSmoothingEnabled = false;   // reset by every canvas resize
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------------- assets ---------------- */
+// sprites/1.png .. 89.png, numbered like the original bitmap resources
+// (sheets/ holds sprite-stacking slices for a possible pseudo-3D mode; the game does not load them)
+const BITMAPS = {};
+const BITMAP_IDS = Array.from({ length: 89 }, (_, i) => i + 1);
+// actorFrameToSpriteTbl[0..21]: player frame -> sprite id
+const PSPRITE = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
+let assetsReady = false;
+(function load() {
+  let pending = BITMAP_IDS.length;
+  const done = () => { if (--pending === 0) assetsReady = true; };
+  for (const id of BITMAP_IDS) {
+    const im = new Image();
+    im.onload = done;
+    im.onerror = done;            // a missing sprite must not block the game
+    im.src = `sprites/${id}.png`;
+    BITMAPS[id] = im;
+  }
+})();
+
+/* ---------------- sound (WebAudio, synthesized; M toggles) ---------------- */
+const audio = (() => {
+  let ac = null, muted = false;
+  try { muted = localStorage.getItem('snow-chaser-muted') === '1'; } catch (e) { /* ignore */ }
+  function unlock() {               // must run inside a user gesture
+    if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try { ac = new AC(); } catch (e) { ac = null; }
+  }
+  function tone(freq, dur, { type = 'square', vol = 0.05, slide = 0, delay = 0 } = {}) {
+    const t0 = ac.currentTime + delay;
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t0 + dur);
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g).connect(ac.destination);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  }
+  function noise(dur, { vol = 0.08, delay = 0, lp = 1200 } = {}) {
+    const t0 = ac.currentTime + delay;
+    const n = Math.max(1, Math.floor(ac.sampleRate * dur));
+    const buf = ac.createBuffer(1, n, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    s.buffer = buf; f.type = 'lowpass'; f.frequency.value = lp; g.gain.value = vol;
+    s.connect(f).connect(g).connect(ac.destination);
+    s.start(t0);
+  }
+  const FX = {
+    jump:   () => tone(330, 0.12, { slide: 330 }),
+    land:   () => noise(0.06, { vol: 0.05, lp: 800 }),
+    crash:  () => { noise(0.25, { vol: 0.12, lp: 900 }); tone(140, 0.25, { type: 'sawtooth', slide: -90, vol: 0.04 }); },
+    gate:   () => tone(880, 0.08, { type: 'triangle' }),
+    miss:   () => tone(160, 0.22),
+    start:  () => { tone(523, 0.08); tone(784, 0.12, { delay: 0.09 }); },
+    finish: () => [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.12, { type: 'triangle', delay: i * 0.1 })),
+    yeti:   () => { tone(90, 0.6, { type: 'sawtooth', slide: 60, vol: 0.06 }); noise(0.5, { vol: 0.05, lp: 400 }); },
+    chomp:  () => [0, 0.18, 0.36].forEach(t => noise(0.08, { vol: 0.1, lp: 600, delay: t })),
+    bark:   () => { tone(700, 0.06, { slide: -300 }); tone(650, 0.06, { slide: -300, delay: 0.1 }); },
+    wee:    () => [1200, 1400, 1300].forEach((f, i) => tone(f, 0.05, { type: 'sine', vol: 0.04, delay: i * 0.05 })),
+    fire:   () => noise(0.4, { vol: 0.08, lp: 3000 }),
+    bonus:  () => [784, 988, 1175, 1568].forEach((f, i) => tone(f, 0.1, { vol: 0.04, delay: i * 0.07 })),
+  };
+  return {
+    unlock,
+    play(name) {
+      if (!ac || muted || ac.state !== 'running' || !FX[name]) return;
+      try { FX[name](); } catch (e) { /* never let audio break the game */ }
+    },
+    toggleMute() {
+      muted = !muted;
+      try { localStorage.setItem('snow-chaser-muted', muted ? '1' : '0'); } catch (e) { /* ignore */ }
+      return muted;
+    },
+    get muted() { return muted; },
+  };
+})();
+function sfx(name) { audio.play(name); }
+
+function bmp(id, x, y) {
+  const im = BITMAPS[id];
+  if (!im || !im.complete || !im.width) return;
+  ctx.drawImage(im, Math.round(x - im.width / 2), Math.round(y - im.height));
+}
+
+/* ---------------- player frame model (ActorVelStruct) --------
+   f: 0 straight down; 1-3 diagonal->traverse LEFT; 4-6 RIGHT;
+   7,8 snowplow brake; 9,10 stopped; 11 crash; 12 sitting;
+   13-16 airborne/jump; 17-21 airborne trick frames.          */
+// {vAccel, vTarget, hAccel, hDecay}
+const VEL = [
+  [1, 16, 0, 0], [1, 12, 1, 1], [1, 6, 1, 4], [1, 0, 1, 8],
+  [1, 12, 1, 1], [1, 6, 1, 4], [1, 0, 1, 8],
+  [1, 0, 1, 8], [1, 0, 1, 8],
+  [1, 0, 0, 0], [1, 0, 0, 0],
+  [0, 0, 0, 0], [0, 0, 0, 0],
+  [1, 24, 0, 0], [1, 22, 0, 0], [1, 22, 0, 0], [1, 20, 0, 0],
+  [1, 24, 0, 0], [1, 20, 0, 0], [1, 20, 0, 0], [1, 22, 0, 0],
+  [1, 22, 0, 0],
+];
+const XREL = [0, -1, -1, -1, 1, 1, 1, -1, 1, 0, 0, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0, 0];
+// playerTurnFrameNoTbl {left, right}
+const TURN = [
+  [1, 4], [2, 0], [3, 1], [7, 2], [0, 5], [4, 6], [5, 8],
+  [3, 2], [5, 6], [9, 2], [5, 10], [3, 6], [3, 6],
+  [14, 15], [16, 13], [13, 16], [15, 14], [14, 15],
+  [20, 21], [20, 21], [16, 13], [13, 16],
+];
+// UINT_ARRAY_0040a434: airborne frame -> landing frame (11 = crash)
+const LAND = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,6,11,11,11,11,11,11,0];
+// style points per tick while in frame (addStylePoints in updatePlayerActor)
+const FRAME_STYLE = { 7: -1, 8: -1, 9: -1, 10: -1, 16: 2, 18: 4, 19: 4, 20: 8, 21: 8 };
+
+const BORDER_L = 0, BORDER_R = 1, BORDER_T = 2, BORDER_B = 3;
+
+/* ---------------- fixed world layout (setupPermObjects) ------ */
+const SLALOM_X0 = -576, SLALOM_X1 = -320;          // lane
+const GS_X0 = 320, GS_X1 = 512;                    // tree-slalom lane
+const FS_X0 = -160, FS_X1 = 160;                   // freestyle lane
+const START_Y = 640;
+const SS_END = 8640, GS_END = 16640, FS_END = 16640;
+const WORLD_X = 16060, WORLD_TOP = -2060, WORLD_BOT = 32060;
+const COURSE_TRIG_Y = 640;
+
+const game = {
+  state: 'title',      // title | ski | gameover
+  paused: false,
+  px: 0, py: 0,        // world px
+  f: 3,                // player frame
+  vx: 0, vy: 0,        // px/tick
+  inAir: 0,            // airborne ticks remaining
+  style: 0,
+  elapsed: 0,          // ticks
+  accX: 0, accY: 0,    // accumulated travel -> spawn pacing
+  course: 'none',      // none|ss|fs|gs
+  courseT0: 0,
+  entities: [],
+  gatesPassed: 0, gateMissed: 0,
+  nextGate: null,
+  courseStyle0: 0,     // style at course start (free style score)
+  scores: loadScores(), showScores: false, lastScore: null,   // high-score dialog
+  yeti: null,          // {x,y,vx,vy,frame,eating,t0}
+  eatenTimer: 0,
+  msg: null, msgT: 0,
+  tick: 0,             // integer tick counter (animation)
+  turbo: false,
+};
+
+function reset() {
+  game.state = 'title';
+  game.paused = false;
+  game.px = 0; game.py = 0;
+  game.f = 3; game.vx = 0; game.vy = 0; game.inAir = 0;
+  game.style = 0; game.elapsed = 0; game.tick = 0;
+  game.accX = 0; game.accY = 0;
+  game.course = 'none'; game.courseT0 = 0;
+  game.entities = [];
+  game.gatesPassed = 0; game.gateMissed = 0; game.nextGate = null;
+  game.yeti = null; game.eatenTimer = 0;
+  game.turbo = false;
+  game.msg = null; game.msgT = 0;
+  game.showScores = false; game.courseStyle0 = 0;
+
+  const E = game.entities;
+  // ---- title cluster (setupGameTitleActors) ----
+  E.push({ type: 'logo', x: -90, y: 240 });
+  E.push({ type: 'ver',  x: -90, y: 300 });
+  E.push({ type: 'help', x: 140, y: 240 });
+  E.push({ type: 'help2', x: 140, y: 310 });
+  // ---- course signs at y~520, start arrows y=640 ----
+  E.push({ type: 'sign61', x: -448, y: 520 });          // Slalom sign
+  E.push({ type: 'startR', x: -576, y: START_Y });
+  E.push({ type: 'startL', x: -320, y: START_Y });
+  E.push({ type: 'sign63', x: 0,    y: 520 });          // Free Style sign
+  E.push({ type: 'startR', x: -160, y: START_Y });
+  E.push({ type: 'startL', x: 160,  y: START_Y });
+  E.push({ type: 'sign62', x: 448,  y: 520 });          // Tree Slalom sign
+  E.push({ type: 'startR', x: 320,  y: START_Y });
+  E.push({ type: 'startL', x: 512,  y: START_Y });
+  // ---- slalom gates: alternating red/blue pairs x=-496/-400, y=960..8320 step320
+  let flip = true, gid = 0;
+  for (let y = 960; y < SS_END; y += 320) {
+    E.push({ type: flip ? 'flagR' : 'flagB', x: flip ? -496 : -400, y,
+             gate: gid++, gateY: y });
+    flip = !flip;
+  }
+  E.push({ type: 'finishR', x: -576, y: SS_END });
+  E.push({ type: 'finishL', x: -320, y: SS_END });
+  // ---- tree slalom: alternating flags x=400/432 step400 + random tree in lane
+  flip = true;
+  for (let y = 1040; y < GS_END; y += 400) {
+    E.push({ type: flip ? 'flagR' : 'flagB', x: flip ? 400 : 432, y,
+             gate: gid++, gateY: y });
+    flip = !flip;
+    E.push({ type: 'pine', x: 400 + Math.random() * 32, y,
+             s: pick(['pine_s', 'pine_m', 'pine_m2', 'pine_m3']) });
+  }
+  E.push({ type: 'finishR', x: 320, y: GS_END });
+  E.push({ type: 'finishL', x: 512, y: GS_END });
+  E.push({ type: 'finishR', x: -160, y: FS_END });
+  E.push({ type: 'finishL', x: 160, y: FS_END });
+  // ---- chairlift: poles x=-128, y=-1024..23552 step2048; gondolas
+  for (let y = -1024; y <= 23552; y += 2048) {
+    E.push({ type: 'tower', x: -128, y });
+    if (y > -1024) E.push({ type: 'gondola', x: -112, y, vy: -2, s: 'gondola', perm: true });
+    if (y < 23552) E.push({ type: 'gondola', x: -144, y, vy: 2,  s: 'gondola2', perm: true });
+  }
+  // ---- yeti sentinels at the four edges
+  game.yeti = { x: 0, y: WORLD_BOT, vx: 0, vy: 0, f: 0x2a, eating: false, t0: 0,
+                top: { x: 0, y: WORLD_TOP }, bottom: { x: 0, y: WORLD_BOT },
+                left: { x: -WORLD_X, y: 0 }, right: { x: WORLD_X, y: 0 } };
+}
+
+/* ---------------- spawn (addRandomActor) ----------------
+   Every 60px of travel the original spawns one actor on the border
+   the player moved toward, at a random offscreen position, with a
+   type drawn from the region table that position lands in.      */
+function rand(a, b) { return a + Math.random() * (b - a); }
+function pick(arr) { return arr[(Math.random() * arr.length) | 0]; }
+
+function regionFor(x, y) {
+  if ((x >= SLALOM_X0 && x <= SLALOM_X1) && (y >= START_Y && y <= SS_END)) return 'ss';
+  if ((x >= GS_X0 && x <= GS_X1) && (y >= START_Y && y <= GS_END)) return 'gs';
+  if ((x >= FS_X0 && x <= FS_X1) && (y >= START_Y && y <= FS_END)) return 'fs';
+  return 'wild';
+}
+
+// total sprite area proxy: count live entities inside view margin
+function liveCount() {
+  const camX = game.px - W * 0.5, camY = game.py - H / 3;
+  let n = 0;
+  for (const e of game.entities) {
+    if (Math.abs(e.x - (camX + W / 2)) < W / 2 + 120 &&
+        Math.abs(e.y - (camY + H / 2)) < H / 2 + 120) n++;
+  }
+  return n;
+}
+
+function spawnActor(border) {
+  const camX = game.px - W * 0.5, camY = game.py - H / 3;
+  let x, y;
+  if (border === BORDER_L) { x = camX - 60; y = camY + Math.random() * H; }
+  else if (border === BORDER_R) { x = camX + W + 60; y = camY + Math.random() * H; }
+  else if (border === BORDER_T) { x = camX + Math.random() * W; y = camY - 60; }
+  else { x = camX + Math.random() * W; y = camY + H + 60; }
+
+  const region = regionFor(x, y);
+  const area = W * H;
+  const n = liveCount();
+  const E = game.entities;
+
+  if (region === 'ss') {                       // moguls only, cap area/64
+    if (n * 400 > area / 64) return;
+    E.push({ type: 'mogul', x, y });
+    return;
+  }
+  if (region === 'gs') {                       // trees + rare dog, cap area/16
+    if (n * 400 > area / 16) return;
+    if (Math.random() * 64 < 1) E.push(addDog(x, y));
+    else E.push({ type: 'pine', x, y, s: pick(['pine_s', 'pine_m', 'pine_m2', 'pine_m3', 'pine_b']) });
+    return;
+  }
+  if (region === 'fs') {                       // cap area/32
+    if (n * 400 > area / 32) return;
+    const r = Math.random() * 100;
+    if (r < 2) E.push({ type: 'pine', x, y, s: 'dead' });
+    else if (r < 20) E.push({ type: 'pine', x, y, s: pick(['pine_s', 'pine_m', 'pine_m2', 'pine_m3', 'pine_b']) });
+    else if (r < 50) E.push({ type: 'mound', x, y, s: 'bump' });
+    else if (r < 60) E.push({ type: 'mogul', x, y });
+    else if (r < 80) E.push({ type: 'rock', x, y, s: pick(['rock', 'rock2', 'dead']) });
+    else E.push({ type: 'jump', x, y });       // ~20% ramps in freestyle lane
+    return;
+  }
+  // wilderness, cap area/32
+  if (n * 400 > area / 32) return;
+  const r = Math.random() * 1000;
+  if (r < 50) E.push({ type: 'pine', x, y, vx: 0, vy: 0, walk: true, s: 'pine_s' }); // walking tree: pine sprites 49/87/88/89
+  else if (r < 500) E.push({ type: 'pine', x, y, s: pick(['pine_s', 'pine_m', 'pine_m2', 'pine_m3', 'pine_b']) });
+  else if (r < 700) E.push({ type: 'mound', x, y, s: 'bump' });   // small bump
+  else if (r < 750) E.push({ type: 'mogul', x, y });
+  else if (r < 950) E.push({ type: 'rock', x, y, s: pick(['rock', 'rock2', 'dead']) });
+  else if (r < 970) E.push({ type: 'jump', x, y });
+  else if (r < 990) E.push({ type: 'npc', x, y, vx: rand(-1, 1), vy: rand(0, 2) });   // beginner: vy->1
+  else E.push(addDog(x, y));        // dog runs vx=±4
+}
+function addDog(x, y) {
+  const vx = pick([-4, 4]);
+  return { type: 'dog', x, y, vx, vy: pick([-1, 0, 1]), dir: Math.sign(vx) };
+}
+
+/* ---------------- input ---------------- */
+const keys = {};
+// steering keys hand control back from the mouse to the keyboard
+const STEER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+  'KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyQ', 'KeyE', 'KeyZ', 'KeyC',
+  'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad6', 'Numpad7', 'Numpad8', 'Numpad9']);
+// keys that never start the game from the title screen
+const NO_START_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Tab', 'ContextMenu', 'Escape']);
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  audio.unlock();
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].includes(e.code)) e.preventDefault();
+  if (STEER_KEYS.has(e.code)) mouseSteer = false;
+  if (e.code === 'F2') { e.preventDefault(); reset(); game.state = 'ski'; return; }
+  if (e.code === 'F3' || e.code === 'KeyP') { e.preventDefault(); game.paused = !game.paused; return; }
+  if (e.code === 'KeyM') { audio.toggleMute(); return; }
+  if (game.paused) return;                            // no input while paused
+  if (game.showScores) {
+    if (e.code === 'Enter' || e.code === 'Escape' || e.code === 'Space') game.showScores = false;
+    else if ((e.code === 'Delete' || e.code === 'Backspace') && game.lastScore) clearScores(game.lastScore.course);
+    return;
+  }
+  if (game.state === 'gameover') {
+    if (e.code === 'Enter' || e.code === 'Space') { reset(); game.state = 'ski'; }
+    return;
+  }
+  if (game.state === 'title') {                       // any key starts, as the hint says
+    if (NO_START_KEYS.has(e.key) || /^F\d+$/.test(e.key)) return;
+    game.state = 'ski';
+    if (e.code === 'Space' || e.code === 'Enter') return;   // start only, no hop
+  }
+  if (e.code === 'KeyF') game.turbo = !game.turbo;   // original 'f' key: turbo (moves twice per tick)
+  if (game.state === 'ski' && game.eatenTimer === 0 && game.f !== 11 && game.f !== 17) {
+    if (e.code === 'ArrowLeft' || e.code === 'KeyA' || e.code === 'Numpad4') {
+      game.f = TURN[game.f][0];
+      if (game.f === 7) game.vx = Math.max(game.vx - 8, -8);
+    }
+    if (e.code === 'ArrowRight' || e.code === 'KeyD' || e.code === 'Numpad6') {
+      game.f = TURN[game.f][1];
+      if (game.f === 8) game.vx = Math.min(game.vx + 8, 8);
+    }
+    if (e.code === 'ArrowDown' || e.code === 'KeyS' || e.code === 'Numpad2') {
+      if (game.inAir === 0) game.f = 0;
+      else game.f = { 13: 19, 20: 14, 21: 15, 18: 13, 19: 18 }[game.f] || game.f;   // handleKeydownMessage down
+    }
+    if (e.code === 'ArrowUp' || e.code === 'KeyW' || e.code === 'Numpad8') {
+      if (game.inAir === 0) {                                // handleKeydownMessage up
+        if (game.vy === 0) {
+          if (game.f === 3 || game.f === 7 || game.f === 12) { game.f = 9; game.vy = -4; }
+          else if (game.f === 6 || game.f === 8) { game.f = 10; game.vy = -4; }
+        }
+      } else {
+        game.f = { 13: 18, 19: 13, 14: 20, 15: 21, 18: 19 }[game.f] || game.f;
+      }
+    }
+    // numpad diagonals (0x24/0x21/0x23/0x22) + WASD aliases
+    if (game.inAir === 0) {
+      if (e.code === 'Numpad7' || e.code === 'KeyQ') game.f = 3;
+      if (e.code === 'Numpad9' || e.code === 'KeyE') game.f = 6;
+      if (e.code === 'Numpad1' || e.code === 'KeyZ') game.f = 1;
+      if (e.code === 'Numpad3' || e.code === 'KeyC') game.f = 4;
+    }
+    // numpad 0 / Insert / Space = jump (inAir=2, vy-4 if vy>4)
+    if (e.code === 'Numpad0' || e.code === 'Insert' || e.code === 'Space') {
+      if (game.inAir === 0) {
+        game.inAir = 2; game.airMax = 2; game.f = 13; sfx('jump');
+        if (game.vy > 4) game.vy -= 4;
+      }
+    }
+  }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+// leaving the tab pauses a run in progress
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && game.state === 'ski' && game.eatenTimer === 0) game.paused = true;
+});
+
+function hopClick() {   // handleMouseClick
+  if (game.showScores) { game.showScores = false; return; }
+  if (game.paused) { game.paused = false; return; }   // a click / tap only resumes
+  if (!game.state || game.state === 'title') { game.state = 'ski'; return; }
+  if (game.state === 'gameover' || game.eatenTimer > 0) { reset(); game.state = 'ski'; return; }
+  if (game.f === 11) return;                          // a click from sitting (12) hops back up, as in the original
+  if (game.inAir === 0) { game.inAir = 4; game.airMax = 4; game.f = 13; sfx('jump'); }
+  else if (game.f !== 17) {
+    game.f = { 13: 18, 18: 19, 19: 13, 14: 20, 15: 21 }[game.f] || game.f;
+  }
+}
+canvas.addEventListener('mousedown', () => { audio.unlock(); hopClick(); });
+
+// the mouse steers only after it has moved; a steering key gives control back to the keyboard
+let mouseX = null, mouseY = null, mouseSteer = false;
+canvas.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clientY; mouseSteer = true; });
+canvas.addEventListener('mouseleave', () => { mouseX = null; mouseY = null; });
+// touch: drag to steer; a quick tap (< 250 ms, < 12 px) jumps / does a trick like a click
+let tap = null;
+canvas.addEventListener('touchstart', e => {
+  const t = e.touches[0];
+  e.preventDefault();
+  audio.unlock();
+  if (game.showScores) { game.showScores = false; tap = null; return; }
+  if (game.paused) { game.paused = false; tap = null; return; }
+  if (game.state === 'title') { game.state = 'ski'; tap = null; }
+  else if (game.state === 'gameover' || game.eatenTimer > 0) { reset(); game.state = 'ski'; tap = null; }
+  else tap = { x: t.clientX, y: t.clientY, t: performance.now() };
+  mouseX = t.clientX; mouseY = t.clientY; mouseSteer = true;
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  const t = e.touches[0];
+  mouseX = t.clientX; mouseY = t.clientY; mouseSteer = true;
+  if (tap && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) > 12) tap = null;
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener('touchend', () => {
+  if (tap && performance.now() - tap.t < 250 && game.state === 'ski') hopClick();
+  tap = null; mouseX = null; mouseY = null;
+});
+
+// getSkierGroundSpriteFromMousePosition(dx, dy) — exact table
+function groundFrameFromMouse(dx, dy) {
+  if (dy > 0) {
+    if (dx === 0) return 0;
+    const u = (dy << 2) / dx;
+    if (u <= -12) return 0;
+    if (u <= -6) return 1;
+    if (u <= -3) return 2;
+    if (u <= -1) return 3;
+    if (u >= 12) return 0;
+    if (u >= 6) return 4;
+    if (u >= 3) return 5;
+    if (u >= 1) return 6;
+  }
+  return dx < 0 ? 3 : 6;
+}
+// getSkierInAirSpriteFromMousePosition
+function airFrameFromMouse(dx, dy) {
+  if (dx < 0) {
+    if (dy < 0) return dy < dx ? 16 : 14;
+    return -dy < dx ? 13 : 14;
+  }
+  if (dy < 0) return -dy <= dx ? 15 : 16;
+  return (dy <= dx) ? 13 : 14;
+}
+
+/* ---------------- per-tick physics ---------------- */
+function velStep() {
+  // crash frame: bleed both velocities to 0, then sit (frame 12)
+  if (game.f === 11) {
+    game.vx += game.vx < 0 ? 1 : game.vx > 0 ? -1 : 0;
+    game.vy += game.vy < 0 ? 1 : game.vy > 0 ? -1 : 0;
+    if (game.vx === 0 && game.vy === 0) game.f = 12;
+    return;
+  }
+  if (game.f === 12) return;
+  const v = VEL[game.f];
+  // horizontal: cap = unk_6*vy/2, accel unk_4, decay -2; sign = xRelated
+  let xr = XREL[game.f];
+  if (xr === 0) xr = game.vx < 0 ? -1 : game.vx > 0 ? 1 : 0;
+  let ax = xr * game.vx;
+  const cap = (v[3] * Math.max(0, game.vy)) / 2;
+  if (ax > cap) ax = Math.max(cap, ax - 2);
+  else ax = Math.min(cap, ax + v[2]);
+  // vertical: toward unk_2 via unk_0, decay -2 above target
+  let t2 = v[1];
+  if (t2 < game.vy) {
+    const d = game.vy - 2;
+    if (t2 <= d) t2 = d;
+  } else {
+    const d = v[0] + game.vy;
+    if (d <= t2) t2 = d;
+  }
+  game.vy = t2;
+  game.vx = xr * ax;
+}
+
+/* ---------------- update ---------------- */
+let lastT = performance.now();
+let tickAcc = 0;
+function update(now) {
+  const dt = Math.min((now - lastT) / 1000, 0.05);
+  lastT = now;
+  if (game.paused || game.showScores || game.state === 'title' || game.state === 'gameover') return;
+  if (game.eatenTimer > 0) {
+    game.eatenTimer += dt;
+    if (game.eatenTimer > 3.2) { game.state = 'gameover'; }
+    return;
+  }
+
+  // mouse steering → frame selection (exact tables; f11/17 excluded)
+  if (mouseSteer && mouseX !== null && game.f !== 11 && game.f !== 17) {
+    const dx = mouseX - W * 0.5, dy = mouseY - H / 3;
+    game.f = game.inAir === 0 ? groundFrameFromMouse(dx, dy)
+                              : airFrameFromMouse(dx, dy);
+  }
+
+  tickAcc += dt;
+  while (tickAcc >= TICK) {
+    tickAcc -= TICK;
+    step();
+  }
+}
+
+function step() {
+  game.elapsed += TICK;
+  game.tick++;
+
+  const inAir = game.inAir > 0;
+  const prevX = game.px, prevY = game.py;
+  const k = game.turbo ? 2 : 1;      // turbo: the player covers twice the distance per tick
+  game.px += game.vx * k;
+  game.py += game.vy * k;
+  if (inAir) game.inAir--;
+  velStep();
+
+  // landing: airborne frame -> LAND[] (11 = crash landing)
+  if (!inAir && game.inAir === 0 && game.f >= 13 && game.f <= 21) {
+    const lf = LAND[game.f];
+    game.f = lf;
+    if (lf === 11) { addStyle(-64); flash('OUCH!'); sfx('crash'); }
+    else sfx('land');
+  }
+
+  // frame normalization & per-tick style. As in the original updatePlayerActor,
+  // 7-10 are folded into 3/6 before the style lookup, so their -1 never applies.
+  if (game.f === 8 || game.f === 10) game.f = 6;
+  else if (game.f === 7 || game.f === 9) game.f = 3;
+  const st = FRAME_STYLE[game.f];
+  if (st) addStyle(st);
+
+  // spawn pacing: one spawn per 60px travelled per border
+  game.accX += game.px - prevX; game.accY += game.py - prevY;
+  while (game.accY > 60) { spawnActor(BORDER_B); game.accY -= 60; }
+  while (game.accY < -60) { spawnActor(BORDER_T); game.accY += 60; }
+  while (game.accX > 60) { spawnActor(BORDER_R); game.accX -= 60; }
+  while (game.accX < -60) { spawnActor(BORDER_L); game.accX += 60; }
+  // rare snowboarder (1/666 per tick) at top
+  if (Math.random() * 666 < 1 && game.f < 11) {
+    const camX = game.px - W * 0.5;
+    game.entities.push({ type: 'boarder', x: camX + Math.random() * W,
+                         y: game.py - H / 3 - 60, vx: pick([-1, 1]) * rand(2, 9), vy: rand(10, 18) });
+  }
+
+  moveEntities();
+  chaseYeti();
+  collide();
+  courseTrack(prevX, prevY);
+}
+
+function moveEntities() {
+  const E = game.entities;
+  for (const e of E) {
+    if (e.walk) {   // walking tree: 1%/tick start, 10%/tick stop (updateActorTypeA_walkingTree)
+      if (e.vx === 0 && Math.random() < 0.01) e.vx = pick([-1, 1]);
+      else if (e.vx !== 0 && Math.random() < 0.10) e.vx = 0;
+      if (e.vx !== 0) e.fr = !e.fr;
+      e.x += e.vx;
+    } else if (e.type === 'dog') moveDog(e, E);
+    else if (e.fallen) { /* a knocked-over beginner / snowboarder stays down */ }
+    else if (e.vx !== undefined) { e.x += e.vx; e.y += e.vy || 0; }
+    else if (e.vy !== undefined) { e.y += e.vy; }
+  }
+  const camY = game.py - H / 3;
+  // despawn: static props/gates only once they pass ABOVE the screen
+  // (below-screen entities are upcoming and must never be culled);
+  // movers additionally leave when far past the bottom or sides
+  const camX2 = game.px - W * 0.5;
+  game.entities = game.entities.filter(e =>
+    e.y > camY - 160 &&
+    (e.vx === undefined && e.vy === undefined || e.perm ||
+     (e.y < camY + H + 200 && e.x > camX2 - 300 && e.x < camX2 + W + 300)));
+}
+
+// updateActorType2_dog: a dog trots along; once bumped it stops and sniffs about,
+// then runs off again (1/32 per sniff) or first leaves yellow snow (1/100)
+function moveDog(e, E) {
+  if (!e.stopped) {
+    if (game.tick % 2 === 0) e.vy = pick([-1, 0, 1]);
+    e.x += e.vx; e.y += e.vy;
+    return;
+  }
+  e.sniff = !e.sniff;
+  if (e.sniff) {
+    if (Math.random() < 1 / 32) runDog(e);
+  } else if (Math.random() < 1 / 100) {
+    E.push({ type: 'wee', x: e.x - 4 * e.dir, y: e.y - 2 });
+    sfx('wee');
+    runDog(e);
+  }
+}
+function runDog(e) { e.stopped = false; e.hit = false; e.vx = 4 * e.dir; e.vy = pick([-1, 0, 1]); }
+
+/* ---------------- yeti (updateYeti) ---------------- */
+function chaseYeti() {
+  const Y = game.yeti;
+  if (Y.eating) return;
+  // sentinel positions; the one whose edge is crossed activates
+  let active = null, key = null;
+  if (game.py < -2000) { active = Y.top; key = 'top'; }
+  else if (game.py > 32000) { active = Y.bottom; key = 'bottom'; }
+  else if (game.px < -16000) { active = Y.left; key = 'left'; }
+  else if (game.px > 16000) { active = Y.right; key = 'right'; }
+  if (!active) { Y.cur = null; return; }
+
+  if (!Y.cur) { Y.cur = { x: active.x, y: active.y }; flash('The Abominable Snow Monster!'); sfx('yeti'); }
+  let c = Y.cur;
+  // teleport to window edge when player is more than a window away
+  if (game.px - c.x > W) c.x = game.px - W;
+  else if (c.x - game.px > W) c.x = game.px + W;
+  if (game.py - c.y > H) c.y = game.py - H;
+  else if (c.y - game.py > H) c.y = game.py + H;
+  // chase: dx clamped ±16, dy clamped [-10,26] px/tick
+  let dX = game.px - c.x, dY = game.py - c.y;
+  dX = Math.max(-16, Math.min(16, dX));
+  dY = Math.max(-10, Math.min(26, dY));
+  c.x += dX; c.y += dY;
+  c.h = Math.atan2(dX, dY);
+  // catch
+  if (Math.abs(game.px - c.x) < 16 && Math.abs(game.py - c.y) < 24) {
+    Y.eating = true; Y.t0 = 0; game.f = 11; game.eatenTimer = 0.001;
+    sfx('chomp');
+  }
+}
+
+/* ---------------- collisions (handleActorCollision) ---------- */
+function collide() {
+  // only while moving; nothing new while crashed (11), sitting (12) or tumbling (17)
+  if (game.f === 11 || game.f === 12 || game.f === 17 || (game.vx === 0 && game.vy === 0)) return;
+  const airborne = game.inAir > 0;
+  for (const e of game.entities) {
+    if (e.hit) continue;
+    const dx = e.x - game.px, dy = e.y - game.py;
+    if (Math.abs(dx) > 40 || Math.abs(dy) > 40) continue;
+    const behind = dy < 0;                 // overlap bias for brushes
+    switch (e.type) {
+      case 'mound':                        // bump -> hop +1
+        if (!airborne && Math.abs(dx) < 10 && dy > -6 && dy < 6) {
+          game.inAir = 4; game.airMax = 4; game.f = 13; addStyle(1); e.hit = true; sfx('jump');
+        }
+        break;
+      case 'mogul':                        // moguls -> hop only from frame 0
+        if (!airborne && game.f === 0 && Math.abs(dx) < 14 && dy > -8 && dy < 8) {
+          game.inAir = 1; game.airMax = 1; game.f = 13;
+          if (game.vy > 4) game.vy /= 2;
+          e.hit = true;
+        }
+        break;
+      case 'jump': {                       // rainbow ramp: big air while descending
+        const h = 8;
+        if (Math.abs(dx) < 14 && Math.abs(dy) < 8 && game.vy > 0 &&
+            (!airborne || game.inAir < h / 2)) {
+          game.inAir = Math.max(game.inAir, Math.round(game.vy));
+          game.airMax = game.inAir;
+          game.f = 13; addStyle(1); e.hit = true; sfx('jump');
+        }
+        break;
+      }
+      case 'pine': case 'rock': case 'npc': case 'boarder':
+      case 'gondola': case 'tower': case 'burning': {
+        const tree = e.type === 'pine' || e.type === 'burning';
+        const obH = e.type === 'tower' ? 24 : tree ? 16 : 10;
+        const obW = tree ? 12 : 10;
+        if (airborne) {
+          // the original only reacts when the sprites overlap
+          if (Math.abs(dx) >= obW || Math.abs(dy) >= 10) break;
+          if (game.inAir > obH) {          // cleared it
+            if (e.type === 'burning') {    // jumping a burning tree puts it out: +1000
+              e.type = 'pine'; e.s = 'dead';
+              addStyle(1000); flash('+1000!'); sfx('bonus');
+            } else addStyle(6);
+            e.hit = true;
+          } else {
+            if (e.s === 'dead' && e.type !== 'burning') {
+              // a dead tree hit in the air catches fire (+16); the skier tumbles.
+              // It stays collidable, so it can be jumped later for the +1000.
+              e.type = 'burning';
+              game.f = 17; addStyle(16); flash('Fire!'); sfx('fire');
+            } else { knockOver(e); tumble(); e.hit = true; }
+          }
+          break;
+        }
+        if (Math.abs(dx) > obW) {          // brush: graze -> halve vy
+          if (behind && Math.abs(dx) < obW + 8 && Math.abs(dy) < 8) {
+            game.vy /= 2; e.hit = true;
+          }
+          break;
+        }
+        if (Math.abs(dy) < 10) { knockOver(e); crash(); e.hit = true; if (e.walk) e.vx = 0; }
+        break;
+      }
+      case 'dog': {                        // bumping a running dog stops it (+3)
+        if (!airborne && Math.abs(dx) < 12 && dy > -16 && dy < 6) {
+          if (behind) game.vy /= 2;
+          if (!e.stopped) { e.stopped = true; e.vx = 0; e.vy = 0; addStyle(3); sfx('bark'); }
+          e.hit = true;
+        }
+        break;
+      }
+      case 'wee': {                        // yellow snow: slows you down, -16
+        if (!airborne && Math.abs(dx) < 10 && Math.abs(dy) < 6) {
+          game.vy /= 2; addStyle(-16); e.hit = true; sfx('land');
+        }
+        break;
+      }
+      case 'flagR': case 'flagB':
+      case 'sign61': case 'sign62': case 'sign63':
+      case 'startR': case 'startL': case 'finishR': case 'finishL':
+      case 'help': case 'help2': {
+        if (!airborne && behind && Math.abs(dx) < 12 && dy > -24 && dy < 4) {
+          game.vy /= 2; e.hit = true;
+        }
+        break;
+      }
+    }
+    if (game.eatenTimer > 0 || game.f === 11 || game.f === 17) break;
+  }
+}
+
+// style points are only scored on the free style course (addStylePoints)
+function addStyle(p) { if (game.course === 'fs') game.style += p; }
+
+// the other side of handleActorCollision: a beginner or snowboarder the player
+// runs into falls over and stays down (+20)
+function knockOver(e) {
+  if ((e.type === 'npc' || e.type === 'boarder') && !e.fallen) {
+    e.fallen = true; e.fallAir = game.inAir > 0; e.vx = 0; e.vy = 0;
+    addStyle(20);
+  }
+}
+
+function crash() {                 // ground hit: frame 11, -32
+  if (game.f === 11) return;
+  game.f = 11; addStyle(-32);
+  flash('OUCH!'); sfx('crash');
+}
+
+function tumble() {                // air hit: frame 17, -32, then a crash landing
+  if (game.f === 17) return;
+  game.f = 17; addStyle(-32);
+  flash('OUCH!'); sfx('crash');
+}
+
+/* ---------------- course timing (updateSs/Fs/GsGameMode) ------ */
+function courseTrack(prevX, prevY) {
+  const x = game.px, y = game.py;
+  // a course starts only when its start line (y = 640) is crossed downhill inside the lane
+  if (game.course === 'none' && prevY <= COURSE_TRIG_Y && y > COURSE_TRIG_Y) {
+    let c = null;
+    if (x >= SLALOM_X0 && x <= SLALOM_X1) c = 'ss';
+    else if (x >= FS_X0 && x <= FS_X1) c = 'fs';
+    else if (x >= GS_X0 && x <= GS_X1) c = 'gs';
+    if (c) {
+      game.course = c; game.courseT0 = game.elapsed; game.courseStyle0 = game.style;
+      game.gatesPassed = 0; game.gateMissed = 0;
+      for (const e of game.entities) if (e.gate !== undefined) { e.passed = false; e.missed = false; }
+      game.nextGate = c === 'fs' ? null : firstGate(c);
+      flash(COURSE_NAME[c] + '!'); sfx('start');
+    }
+  }
+  if (game.course === 'ss') {
+    if (y > SS_END) { endCourse('Slalom', SS_END); return; }
+    if (y <= COURSE_TRIG_Y) { game.course = 'none'; return; }
+    gateCheck('ss', prevX, prevY);
+  } else if (game.course === 'gs') {
+    if (y > GS_END) { endCourse('Tree Slalom', GS_END); return; }
+    if (y <= COURSE_TRIG_Y) { game.course = 'none'; return; }
+    gateCheck('gs', prevX, prevY);
+  } else if (game.course === 'fs') {
+    if (y > FS_END) { endCourse('Free Style', FS_END); return; }
+    if (y <= COURSE_TRIG_Y) { game.course = 'none'; return; }
+  }
+}
+function firstGate(course) {
+  let best = null;
+  for (const e of game.entities) {
+    if (e.gate === undefined) continue;
+    const inLane = course === 'ss' ? (e.x >= -576 && e.x <= -320)
+                : course === 'gs' ? (e.x >= 320 && e.x <= 512) : false;
+    if (inLane && e.gateY > game.py && (!best || e.gateY < best.gateY)) best = e;
+  }
+  return best;
+}
+function gateCheck(course, prevX, prevY) {
+  const g = game.nextGate;
+  if (!g) return;
+  if (game.py <= g.gateY) return;
+  // x where the skier crossed the gate line (linear interpolation, as in the original)
+  const dy = game.py - prevY;
+  const cx = dy > 0 ? game.px - (game.px - prevX) * (game.py - g.gateY) / dy : game.px;
+  // red flags are passed on their LEFT, blue flags on their RIGHT; otherwise +5 s
+  const missed = (g.type === 'flagR' && cx > g.x) || (g.type === 'flagB' && cx < g.x);
+  if (missed) { g.missed = true; game.gateMissed++; game.courseT0 -= 5; flash('missed gate +5s'); sfx('miss'); }
+  else { g.passed = true; game.gatesPassed++; sfx('gate'); }
+  game.nextGate = firstGate(course);
+}
+// High Scores: slalom / tree slalom rank by time (lower is better),
+// free style by the style points earned on the run (higher is better)
+const COURSE_NAME = { ss: 'Slalom', fs: 'Free Style', gs: 'Tree Slalom' };
+function loadScores() {
+  try {
+    const s = JSON.parse(localStorage.getItem('snow-chaser-scores'));
+    if (s && Array.isArray(s.ss) && Array.isArray(s.fs) && Array.isArray(s.gs)) return s;
+  } catch (e) { /* storage unavailable */ }
+  return { ss: [], fs: [], gs: [] };
+}
+function saveScores() {
+  try { localStorage.setItem('snow-chaser-scores', JSON.stringify(game.scores)); } catch (e) { /* ignore */ }
+}
+function clearScores(c) {          // Delete / Backspace in the High Scores dialog
+  game.scores[c] = [];
+  saveScores();
+}
+function endCourse(name, endY) {
+  const c = game.course;
+  const t = game.elapsed - game.courseT0;
+  const value = c === 'fs' ? game.style - game.courseStyle0 : Math.round(t * 100) / 100;
+  const entry = { v: value, at: Date.now() };
+  const list = game.scores[c];
+  list.push(entry);
+  list.sort((a, b) => c === 'fs' ? b.v - a.v : a.v - b.v);
+  if (list.length > 10) list.length = 10;
+  saveScores();
+  game.lastScore = { course: c, entry };
+  game.course = 'none';
+  game.showScores = true;                     // High Scores dialog
+  if (game.f !== 11 && game.f !== 17) game.f = game.inAir > 0 ? 14 : 3;   // stop at the finish
+  sfx('finish');
+  flash(c === 'fs' ? `${name}: ${value} style points`
+                   : `${name}: ${t.toFixed(2)}s, ${game.gatesPassed}/${game.gatesPassed + game.gateMissed} gates`);
+}
+
+function flash(t) { game.msg = t; game.msgT = performance.now() + 1600; }   // shown for 1.6 s
+
+/* ---------------- render ---------------- */
+// sheet/prop name -> real bitmap id
+const PROP_SPRITE = {
+  pine_s: 49, pine_b: 51, pine_m: 87, pine_m2: 88, pine_m3: 89,
+  dead: 50, rock: 45, rock2: 46, mound: 47, bump: 48, mogul: 27,
+};
+let camXv = 0, camYv = 0;
+
+function render(now) {
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, H);
+  if (!assetsReady) return;
+  camXv = game.px - W * 0.5;
+  camYv = game.py - H / 3;
+
+  const es = [...game.entities].sort((a, b) => a.y - b.y);
+  for (const e of es) {
+    const sx = e.x - camXv, sy = e.y - camYv;
+    if (sx < -160 || sx > W + 160 || sy < -160 || sy > H + 160) continue;
+    switch (e.type) {
+      case 'logo': bmp(53, sx, sy); break;
+      case 'ver':  bmp(54, sx, sy); break;
+      case 'pine':    bmp(e.walk
+        ? (e.vx === 0 ? 49 : (e.fr ? 88 : e.vx < 0 ? 87 : 89))
+        : (PROP_SPRITE[e.s] || 49), sx, sy); break;
+      case 'rock':    bmp(PROP_SPRITE[e.s] || 45, sx, sy); break;
+      case 'mound':   bmp(PROP_SPRITE[e.s || 'bump'], sx, sy); break;
+      case 'tower':   bmp(64, sx, sy); break;
+      case 'gondola': bmp(e.s === 'gondola2' ? 67 : 65, sx, sy); break;
+      case 'mogul':   bmp(27, sx, sy); break;
+      case 'jump':    bmp(52, sx, sy); break;
+      case 'sign61':  bmp(61, sx, sy); break;
+      case 'sign62':  bmp(62, sx, sy); break;
+      case 'sign63':  bmp(63, sx, sy); break;
+      case 'startR':  bmp(57, sx, sy); break;
+      case 'startL':  bmp(58, sx, sy); break;
+      case 'finishR': bmp(59, sx, sy); break;
+      case 'finishL': bmp(60, sx, sy); break;
+      case 'help':    bmp(55, sx, sy); break;
+      case 'help2':   bmp(56, sx, sy); break;
+      case 'pole':    bmp(86, sx, sy); break;
+      case 'npc':                                  // beginner frames 22-26 -> sprites 28-32
+        bmp(e.fallen ? (e.fallAir ? 32 : 31) : e.vx < -1 ? 29 : e.vx > 1 ? 30 : 28, sx, sy);
+        break;
+      case 'boarder':                              // riding 37-39, knocked over 40
+        bmp(e.fallen ? 40 : 37 + ((game.tick >> 1) % 3), sx, sy);
+        break;
+      case 'dog': {                                // 33/34 face left, 35/36 face right
+        const legs = e.stopped ? (game.tick >> 3) & 1 : game.tick & 1;
+        bmp((e.dir < 0 ? 33 : 35) + legs, sx, sy);
+        break;
+      }
+      case 'burning': bmp([83, 84, 85, 84][game.tick % 4], sx, sy); break;   // tree on fire
+      case 'wee':     bmp(82, sx, sy); break;      // yellow snow
+      case 'flagR': {
+        bmp(23, sx, sy);
+        if (e.passed) bmp(25, sx, sy);
+        else if (e.missed) bmp(26, sx, sy);
+        break;
+      }
+      case 'flagB': {
+        bmp(24, sx, sy);
+        if (e.passed) bmp(25, sx, sy);
+        else if (e.missed) bmp(26, sx, sy);
+        break;
+      }
+    }
+  }
+
+  // yeti: chase sprite 68, eating anim = frames 50-55 -> sprites 76-81
+  if (game.yeti && game.yeti.cur) {
+    const c = game.yeti.cur;
+    const sx = c.x - camXv, sy = c.y - camYv;
+    if (game.eatenTimer > 0) {
+      bmp(76 + Math.min(5, Math.floor(game.eatenTimer * 2)), sx, sy);
+    } else {
+      bmp(68 + ((game.tick >> 1) % 4), sx, sy);   // running frames 68-71
+    }
+  }
+
+  // player: real per-frame sprite (actorFrameToSpriteTbl)
+  const psx = game.px - camXv, psy = game.py - camYv;
+  if (game.eatenTimer === 0) {
+    if (game.inAir > 0) {
+      // parabolic arc: peak lift at mid-flight + shadow at ground
+      const peak = Math.min(30, (game.airMax || 4) * 1.2);
+      const t = game.airMax ? 1 - game.inAir / game.airMax : 0;
+      const z = Math.round(4 * peak * t * (1 - t));
+      ctx.save();
+      ctx.globalAlpha = 0.25;
+      ctx.beginPath();
+      ctx.ellipse(psx, psy, 8, 3, 0, 0, 7);
+      ctx.fillStyle = '#888';
+      ctx.fill();
+      ctx.restore();
+      bmp(PSPRITE[game.f], psx, psy - z);
+    } else {
+      bmp(PSPRITE[game.f], psx, psy);
+    }
+  }
+
+  // HUD
+  const hudW = 128, hudH = 62;
+  const hx = W - hudW - 8, hy = TOPBAR + 6;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(hx, hy, hudW, hudH);
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 1;
+  ctx.strokeRect(hx + 0.5, hy + 0.5, hudW - 1, hudH - 1);
+  ctx.fillStyle = '#000'; ctx.font = '12px Tahoma, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  const t = game.course === 'none' ? game.elapsed : game.elapsed - game.courseT0;
+  const mm = (t / 60) | 0, ss = (t % 60) | 0, cc = ((t * 100) | 0) % 100;
+  const timeStr = `${mm}:${String(ss).padStart(2, '0')}.${String(cc).padStart(2, '0')}`;
+  let dist = game.py / PX_PER_M;
+  if (game.course === 'ss') dist = (SS_END - game.py) / PX_PER_M;
+  else if (game.course === 'gs' || game.course === 'fs') dist = (GS_END - game.py) / PX_PER_M;
+  const speed = Math.round(game.vy * 1000 / (40 * PX_PER_M));
+  ctx.fillText('Time:', hx + 6, hy + 15); ctx.fillText('  ' + timeStr, hx + 40, hy + 15);
+  ctx.fillText('Dist:', hx + 6, hy + 29); ctx.fillText(String(Math.max(0, Math.round(dist))).padStart(2, '0') + 'm', hx + 52, hy + 29);
+  ctx.fillText('Speed:', hx + 6, hy + 43); ctx.fillText(String(Math.max(0, speed)).padStart(2, '0') + 'm/s', hx + 52, hy + 43);
+  ctx.fillText('Style:', hx + 6, hy + 57); ctx.fillText(String(game.style), hx + 64, hy + 57);
+  if (audio.muted) {
+    ctx.font = '10px Tahoma, sans-serif'; ctx.fillStyle = '#888';
+    ctx.fillText('sound off (M)', hx + 6, hy + hudH + 12);
+  }
+
+  if (game.msg && performance.now() < game.msgT) {
+    ctx.font = 'bold 16px Tahoma, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#000';
+    ctx.fillText(game.msg, W / 2, H * 0.2);
+  }
+
+  if (game.paused) {
+    overlay('Paused — F3, click or tap to resume');
+  } else if (game.state === 'title') {
+    ctx.font = 'bold 14px Tahoma, sans-serif';
+    ctx.textAlign = 'center'; ctx.fillStyle = '#555';
+    ctx.fillText('Click, tap or press any key to ski', W / 2, H / 3 + 130);
+  } else if (game.state === 'gameover') {
+    overlay('GAME OVER — click, tap or F2 to restart');
+  }
+
+  // High Scores dialog (shown at course finish, like the original)
+  if (game.showScores && game.lastScore) {
+    const c = game.lastScore.course;
+    const list = game.scores[c].slice(0, 8);
+    const mine = list.indexOf(game.lastScore.entry);
+    const rows = list.length + (mine < 0 ? 1 : 0);
+    const dw = 240, dh = 60 + rows * 18 + 40;
+    const dx = W / 2 - dw / 2, dy = H / 3 - dh / 2 + 40;
+    ctx.fillStyle = '#f0f0f0';
+    ctx.fillRect(dx, dy, dw, dh);
+    ctx.strokeStyle = '#000'; ctx.strokeRect(dx + 0.5, dy + 0.5, dw - 1, dh - 1);
+    ctx.fillStyle = '#666'; ctx.fillRect(dx, dy, dw, 20);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px Tahoma, sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.fillText('High Scores — ' + COURSE_NAME[c], dx + 6, dy + 14);
+    ctx.strokeStyle = '#fff'; ctx.strokeRect(dx + dw - 16, dy + 4, 12, 12);
+    ctx.fillText('×', dx + dw - 15, dy + 14);
+    ctx.fillStyle = '#000'; ctx.font = '12px Tahoma, sans-serif';
+    const fmt = v => c === 'fs' ? `${v} pts` : `${v.toFixed(2)} s`;
+    list.forEach((sc, i) => {
+      ctx.fillText(`${i + 1}.  ${fmt(sc.v)}` + (i === mine ? "  <-- that's you!" : ''),
+                   dx + 24, dy + 40 + i * 18);
+    });
+    if (mine < 0) ctx.fillText(`you:  ${fmt(game.lastScore.entry.v)}`, dx + 24, dy + 40 + list.length * 18);
+    ctx.fillStyle = '#888'; ctx.font = '10px Tahoma, sans-serif';
+    ctx.fillText('Del: clear records', dx + 8, dy + dh - 6);
+    ctx.fillStyle = '#000'; ctx.font = '12px Tahoma, sans-serif';
+    const oy = dy + dh - 34;
+    ctx.fillStyle = '#e0e0e0'; ctx.fillRect(dx + dw / 2 - 30, oy, 60, 22);
+    ctx.strokeStyle = '#000'; ctx.strokeRect(dx + dw / 2 - 30 + 0.5, oy + 0.5, 59, 21);
+    ctx.fillStyle = '#000'; ctx.textAlign = 'center';
+    ctx.fillText('OK', dx + dw / 2, oy + 16);
+  }
+}
+function overlay(text) {
+  ctx.font = 'bold 20px Tahoma, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const w2 = ctx.measureText(text).width + 30;
+  ctx.fillStyle = '#ffffcc';
+  ctx.fillRect(W / 2 - w2 / 2, H / 2 - 20, w2, 40);
+  ctx.strokeStyle = '#000'; ctx.strokeRect(W / 2 - w2 / 2 + 0.5, H / 2 - 19.5, w2 - 1, 39);
+  ctx.fillStyle = '#000';
+  ctx.fillText(text, W / 2, H / 2);
+}
+
+/* ---------------- main loop ---------------- */
+reset();
+function frame(now) {
+  update(now);
+  render(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
